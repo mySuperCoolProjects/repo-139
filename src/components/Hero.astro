@@ -1,0 +1,491 @@
+<script>
+  //@ts-nocheck
+  import * as THREE from 'three';
+  import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+  import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+  import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+  import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
+
+  const GRAVITY = 1000;
+  const windForce = new THREE.Vector3();
+  const intersectionPoint = new THREE.Vector3(1000, 1000, 1000);
+  const tmpForce = new THREE.Vector3();
+  const vector = new THREE.Vector3();
+  const diff = new THREE.Vector3();
+
+  let scene, camera, renderer, flag, plane, ray, mouse, pointLight;
+  let windStrength,
+    start,
+    mousemoved = false;
+  let composer, bloomPass, renderPass, ripplePass;
+
+  const spring = {
+    position: new THREE.Vector3(),
+    velocity: new THREE.Vector3(),
+    damping: 0.08, // Reduced damping for more fluidity
+    stiffness: 0.22, // Increased stiffness for more pronounced spring effect
+    target: new THREE.Vector3()
+  };
+
+  const rippleShader = {
+    uniforms: {
+      tDiffuse: { value: null },
+      mouse: { value: new THREE.Vector2(-1, -1) }, // Mouse position in normalized coordinates
+      time: { value: 0 },
+      resolution: {
+        value: new THREE.Vector2(window.innerWidth, window.innerHeight)
+      }
+    },
+    vertexShader: `
+        varying vec2 vUv;
+        void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+    `,
+    fragmentShader: `
+        uniform sampler2D tDiffuse;
+        uniform vec2 mouse;
+        uniform float time;
+        uniform vec2 resolution;
+        varying vec2 vUv;
+        
+        float ripple(vec2 uv, vec2 point, float radius, float strength) {
+            float dist = distance(uv * resolution, point * resolution);
+            if (dist < radius) {
+                return sin(dist * 10.0 - time * 5.0) * strength * (radius - dist) / radius;
+            }
+            return 0.0;
+        }
+
+        void main() {
+            vec2 uv = vUv;
+            float effect = ripple(uv, mouse, 50.0, 0.02); // radius and strength of the ripple
+            vec2 rippleUV = uv + (uv - mouse) * effect;
+            gl_FragColor = texture2D(tDiffuse, rippleUV);
+        }
+    `
+  };
+
+  class Vertex {
+    constructor(x, y, z, mass, drag, geoSolver) {
+      this.position = new THREE.Vector3();
+      this.previous = new THREE.Vector3();
+      this.original = new THREE.Vector3();
+      this.a = new THREE.Vector3();
+      this.invMass = 1 / mass;
+      this.drag = drag;
+
+      geoSolver(x, y, this.position);
+      this.previous.copy(this.position);
+      this.original.copy(this.position);
+    }
+
+    addForce(force) {
+      this.a.addScaledVector(force, this.invMass);
+    }
+
+    integrate(timesq) {
+      vector.subVectors(this.position, this.previous);
+      this.previous.copy(this.position);
+      this.position
+        .add(vector.multiplyScalar(this.drag))
+        .add(this.a.multiplyScalar(timesq));
+      this.a.set(0, 0, 0);
+    }
+
+    reset() {
+      this.position.copy(this.original);
+      this.previous.copy(this.original);
+    }
+  }
+
+  class Flag {
+    constructor(w, h, x, y, textureURL) {
+      this.width = w;
+      this.height = h;
+      this.segs = [20, 2]; // Increased segments for more detail
+      this.particles = [];
+      this.constraints = [];
+      this.pins = Array.from({ length: 21 }, (_, k) => k);
+      this.timestepSq = 0.000324;
+      this.gravity = new THREE.Vector3(0, -GRAVITY, 0);
+
+      this.initParticles();
+
+      const loader = new THREE.TextureLoader();
+      const clothTexture = loader.load(textureURL);
+      clothTexture.flipY = true;
+
+      // Normal map for more realistic cloth effect
+      const normalMap = loader.load(
+        'https://threejs.org/examples/textures/waternormals.jpg'
+      );
+      normalMap.wrapS = normalMap.wrapT = THREE.RepeatWrapping;
+
+      this.clothMaterial = new THREE.MeshPhysicalMaterial({
+        map: clothTexture,
+        side: THREE.DoubleSide,
+        normalMap: normalMap,
+        normalScale: new THREE.Vector2(0.8, 0.8),
+        metalness: 0.6,
+        roughness: 0.8,
+        transparent: true,
+        envMapIntensity: 1.2
+      });
+
+      this.geometry = new THREE.BufferGeometry();
+      this.createGeometry();
+
+      this.mesh = new THREE.Mesh(this.geometry, this.clothMaterial);
+      this.mesh.position.set(x, y, 0);
+      this.mesh.position.y = 0;
+      this.mesh.castShadow = true;
+      this.mesh.receiveShadow = true;
+    }
+
+    initParticles() {
+      const [segX, segY] = this.segs;
+      const restDistanceX = this.width / segX;
+      const restDistanceY = this.height / segY;
+      const totalParticles = (segX + 1) * (segY + 1);
+
+      for (let i = 0; i < totalParticles; i++) {
+        const v = Math.floor(i / (segX + 1));
+        const u = i % (segX + 1);
+        this.particles.push(
+          new Vertex(
+            u / segX,
+            v / segY,
+            0,
+            0.2 - (v / segY) * 0.1,
+            0.98,
+            this.geoSolver()
+          )
+        );
+      }
+
+      for (let v = 0; v < segY; v++) {
+        for (let u = 0; u < segX; u++) {
+          const i = v * (segX + 1) + u;
+          this.constraints.push([
+            this.particles[i],
+            this.particles[i + 1],
+            restDistanceX
+          ]);
+          this.constraints.push([
+            this.particles[i],
+            this.particles[i + segX + 1],
+            restDistanceY
+          ]);
+        }
+      }
+
+      for (let v = 0; v < segY; v++) {
+        this.constraints.push([
+          this.particles[v * (segX + 1) + segX],
+          this.particles[(v + 1) * (segX + 1) + segX],
+          restDistanceY
+        ]);
+      }
+
+      for (let u = 0; u < segX; u++) {
+        this.constraints.push([
+          this.particles[segY * (segX + 1) + u],
+          this.particles[segY * (segX + 1) + u + 1],
+          restDistanceX
+        ]);
+      }
+    }
+
+    satisfyConstraints(p1, p2, distance) {
+      diff.subVectors(p2.position, p1.position);
+      const currentDist = diff.length();
+      if (currentDist === 0) return;
+      const correction = diff
+        .multiplyScalar(1 - distance / currentDist)
+        .multiplyScalar(0.5);
+      p1.position.add(correction);
+      p2.position.sub(correction);
+    }
+
+    solve(time) {
+      const particlesLength = this.particles.length;
+      const constraintsLength = this.constraints.length;
+      const pinsLength = this.pins.length;
+      const mw = this.mesh.matrixWorld;
+
+      for (let i = 0; i < particlesLength; i++) {
+        const particle = this.particles[i];
+        vector.copy(particle.position).applyMatrix4(mw);
+        diff.subVectors(vector, intersectionPoint);
+        if (diff.lengthSq() < 10000) {
+          tmpForce.set(0, 0, -30000).divideScalar(diff.length());
+          particle.addForce(tmpForce);
+        }
+        particle.addForce(this.gravity);
+        particle.integrate(this.timestepSq);
+      }
+
+      for (let i = 0; i < constraintsLength; i++) {
+        const constraint = this.constraints[i];
+        this.satisfyConstraints(constraint[0], constraint[1], constraint[2]);
+      }
+
+      for (let i = 0; i < pinsLength; i++) {
+        const p = this.particles[this.pins[i]];
+        p.position.copy(p.original);
+        p.previous.copy(p.original);
+      }
+    }
+
+    render() {
+      const positions = this.geometry.attributes.position.array;
+      const particlesLength = this.particles.length;
+      for (let i = 0, j = 0; i < particlesLength; i++, j += 3) {
+        const particle = this.particles[i];
+        positions[j] = particle.position.x;
+        positions[j + 1] = particle.position.y;
+        positions[j + 2] = particle.position.z;
+      }
+
+      this.geometry.attributes.position.needsUpdate = true;
+      this.geometry.computeVertexNormals();
+    }
+
+    geoSolver() {
+      const w = this.width,
+        h = this.height;
+      return (u, v, target) => {
+        target.set(u * w - w / 2, (1 - v) * h - h / 2, 0); // Center vertically
+      };
+    }
+
+    createGeometry() {
+      const [segX, segY] = this.segs;
+      const positions = new Float32Array((segX + 1) * (segY + 1) * 3);
+      const indices = [];
+      const uvs = new Float32Array((segX + 1) * (segY + 1) * 2);
+
+      for (let v = 0; v <= segY; v++) {
+        for (let u = 0; u <= segX; u++) {
+          const i = v * (segX + 1) + u;
+          this.geoSolver()(u / segX, v / segY, vector);
+          positions[i * 3] = vector.x;
+          positions[i * 3 + 1] = vector.y;
+          positions[i * 3 + 2] = vector.z;
+          uvs[i * 2] = u / segX;
+          uvs[i * 2 + 1] = 1 - v / segY;
+        }
+      }
+
+      for (let v = 0; v < segY; v++) {
+        for (let u = 0; u < segX; u++) {
+          const i = v * (segX + 1) + u;
+          indices.push(i, i + 1, i + segX + 1);
+          indices.push(i + segX + 1, i + 1, i + segX + 2);
+        }
+      }
+
+      this.geometry.setAttribute(
+        'position',
+        new THREE.BufferAttribute(positions, 3)
+      );
+      this.geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+      this.geometry.setIndex(indices);
+      this.geometry.computeVertexNormals();
+    }
+  }
+
+  function init() {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+
+    scene = new THREE.Scene();
+
+    camera = new THREE.PerspectiveCamera(
+      30,
+      window.innerWidth / window.innerHeight,
+      1,
+      10000
+    );
+    camera.position.set(0, 0, 1000);
+
+    scene.add(new THREE.AmbientLight(0x404040));
+
+    const light = new THREE.DirectionalLight(0xffffff, 1);
+    light.position.set(50, 50, 50);
+    light.castShadow = false;
+    light.shadow.mapSize.width = 2048;
+    light.shadow.mapSize.height = 2048;
+    scene.add(light);
+
+    const backLight = new THREE.DirectionalLight(0xffffff, 0.5);
+    backLight.position.set(-100, 100, -100);
+    backLight.castShadow = true;
+    scene.add(backLight);
+
+    flag = new Flag(
+      210,
+      297,
+      0,
+      0,
+      'https://s3-us-west-2.amazonaws.com/s.cdpn.io/982762/thank-you.png'
+    );
+    scene.add(flag.mesh);
+
+    flag.clothMaterial.opacity = 0;
+
+    pointLight = new THREE.PointLight(0xffffff, 1, 500);
+    pointLight.castShadow = true;
+    scene.add(pointLight);
+
+    plane = new THREE.Mesh(
+      new THREE.PlaneGeometry(1000, 1000, 32),
+      new THREE.MeshBasicMaterial({
+        color: 0xffff00,
+        opacity: 0,
+        transparent: true,
+        depthWrite: false,
+        depthTest: false
+      })
+    );
+    plane.position.z = 10;
+    scene.add(plane);
+
+    ray = new THREE.Raycaster();
+    mouse = new THREE.Vector2(10000, 10000);
+
+    renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      alpha: true, // Ensure the renderer allows transparency
+      logarithmicDepthBuffer: true
+    });
+
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.5;
+    renderer.setClearColor(0x000000, 0); // Set clear color to transparent
+    renderer.setPixelRatio(window.devicePixelRatio);
+
+    renderer.outputEncoding = THREE.sRGBEncoding;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    container.appendChild(renderer.domElement);
+
+    // Post-processing
+    composer = new EffectComposer(renderer);
+    const renderPass = new RenderPass(scene, camera);
+    composer.addPass(renderPass);
+
+    bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(window.innerWidth, window.innerHeight),
+      1.5,
+      0.4,
+      0.85
+    );
+    composer.addPass(bloomPass);
+
+    //liquid ripple
+    ripplePass = new ShaderPass(rippleShader);
+    composer.addPass(ripplePass);
+    composer.addPass(bloomPass);
+
+    window.addEventListener('resize', onWindowResize, false);
+    window.addEventListener('pointermove', onMouseMove, false);
+
+    start = performance.now();
+  }
+
+  let lastMouseMove = 0;
+
+  function onMouseMove(event) {
+    mousemoved = true;
+    lastMouseMove = performance.now();
+    mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+    mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+
+    // Update shader uniform safely
+    if (ripplePass.uniforms && ripplePass.uniforms.mouse) {
+      ripplePass.uniforms.mouse.value.x = event.clientX / window.innerWidth;
+      ripplePass.uniforms.mouse.value.y =
+        1.0 - event.clientY / window.innerHeight;
+    }
+    // Reset timeout for mouse release
+    clearTimeout(window.mousereleaseInterval);
+    window.mousereleaseInterval = setTimeout(() => {
+      mousemoved = false;
+      intersectionPoint.set(1000, 1000, 1000);
+    }, 1000);
+  }
+
+  function onWindowResize() {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    composer.setSize(window.innerWidth, window.innerHeight);
+  }
+
+  function animate(t) {
+    requestAnimationFrame(animate);
+
+    const time = performance.now() - start;
+
+    // Deactivate the ripple effect if no recent movement
+    if (performance.now() - lastMouseMove > 1000) {
+      ripplePass.uniforms.mouse.value.set(-1, -1); // Set mouse coordinates out of visible range
+    }
+
+    windStrength = Math.cos(time * 0.0012) * 25 + 15; // Increased wind strength
+
+    if (flag.clothMaterial.opacity < 1) flag.clothMaterial.opacity += 0.009;
+
+    windForce
+      .set(Math.sin(time / 2000), Math.cos(time / 3000), Math.sin(time / 1000))
+      .normalize()
+      .multiplyScalar(windStrength);
+
+    flag.solve(time);
+    flag.render();
+
+    if (mousemoved) {
+      ray.setFromCamera(mouse, camera);
+      const intersects = ray.intersectObject(plane);
+      if (intersects.length) {
+        intersectionPoint.copy(intersects[0].point);
+      }
+
+      if (ripplePass.uniforms && ripplePass.uniforms.time) {
+        ripplePass.uniforms.time.value = 0.0001 * t;
+      }
+    }
+
+    const springForce = new THREE.Vector3()
+      .subVectors(spring.target, spring.position)
+      .multiplyScalar(spring.stiffness);
+    spring.velocity.add(springForce);
+    spring.velocity.multiplyScalar(1 - spring.damping);
+    spring.position.add(spring.velocity);
+
+    // Subtle adjustments to light position for more dynamic lighting effect
+    pointLight.position
+      .copy(spring.position)
+      .add(
+        new THREE.Vector3(
+          Math.sin(time * 0.002) * 5,
+          Math.cos(time * 0.003) * 5,
+          Math.sin(time * 0.004) * 5
+        )
+      );
+
+    //pointLight.position.copy(spring.position);
+
+    // Animate bloom intensity
+    bloomPass.strength = 0.6 + 0.5 * Math.sin(time * 0.001);
+
+    composer.render();
+  }
+
+  init();
+  animate();
+</script>
